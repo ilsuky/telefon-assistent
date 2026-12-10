@@ -12,7 +12,8 @@ import httpx
 from livekit import api
 
 AGENT_NAME = os.getenv("AGENT_NAME", "telefon-assistent")
-THREECX_IP = os.getenv("THREECX_IP")  # IP, von der die 3CX SIP schickt
+# IP(s), von denen SIP kommen darf, kommagetrennt (z. B. 3CX-IP und Docker-Gateway)
+ALLOWED = sorted(ip.strip() for ip in os.getenv("THREECX_IP", "").split(",") if ip.strip())
 SPEACHES = os.getenv("SPEACHES_URL", "http://speaches:8000/v1")
 STT_MODEL = os.getenv("STT_MODEL", "Systran/faster-whisper-small")
 TRUNK_NAME = "3cx"
@@ -30,26 +31,35 @@ async def retry(fn, what, tries=30, delay=4):
 
 
 async def setup_livekit():
-    if not THREECX_IP:
+    if not ALLOWED:
         raise SystemExit("[setup] THREECX_IP fehlt")
     lk = api.LiveKitAPI()  # nutzt LIVEKIT_URL / LIVEKIT_API_KEY / LIVEKIT_API_SECRET
     try:
         trunks = await retry(
             lambda: lk.sip.list_sip_inbound_trunk(api.ListSIPInboundTrunkRequest()), "LiveKit"
         )
-        if not any(t.name == TRUNK_NAME for t in trunks.items):
+        existing = [t for t in trunks.items if t.name == TRUNK_NAME]
+        keep = None
+        for t in existing:
+            if keep is None and sorted(t.allowed_addresses) == ALLOWED:
+                keep = t
+                continue
+            delete = getattr(lk.sip, "delete_trunk", None) or lk.sip.delete_sip_trunk
+            await delete(api.DeleteSIPTrunkRequest(sip_trunk_id=t.sip_trunk_id))
+            print(f"[setup] alten Trunk {t.sip_trunk_id} ({list(t.allowed_addresses)}) geloescht")
+        if keep is None:
             t = await lk.sip.create_sip_inbound_trunk(
                 api.CreateSIPInboundTrunkRequest(
                     trunk=api.SIPInboundTrunkInfo(
                         name=TRUNK_NAME,
                         numbers=[],  # jede gewaehlte Nummer annehmen ...
-                        allowed_addresses=[THREECX_IP],  # ... aber nur von der 3CX
+                        allowed_addresses=ALLOWED,  # ... aber nur von diesen IPs
                     )
                 )
             )
-            print(f"[setup] Inbound-Trunk angelegt: {t.sip_trunk_id}")
+            print(f"[setup] Inbound-Trunk angelegt: {t.sip_trunk_id} erlaubt: {ALLOWED}")
         else:
-            print("[setup] Inbound-Trunk existiert")
+            print(f"[setup] Inbound-Trunk existiert, erlaubt: {ALLOWED}")
 
         rules = await lk.sip.list_sip_dispatch_rule(api.ListSIPDispatchRuleRequest())
         if not any(r.name == RULE_NAME for r in rules.items):
