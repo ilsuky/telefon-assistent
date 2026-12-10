@@ -103,10 +103,19 @@ async def setup_speaches() -> dict:
         out["TTS_MODEL"] = tts_model
 
         if not os.getenv("TTS_VOICE"):
-            voices = _items((await c.get("/audio/voices")).json())
-            mine = [v for v in voices if v.get("model_id", v.get("model")) == tts_model]
-            v = (mine or voices or [{}])[0]
-            voice = v.get("voice_id") or v.get("id") or v.get("name")
+            raw = (await c.get("/audio/voices")).json()
+            print(f"[setup] Stimmen (roh): {str(raw)[:500]}")
+            voices = raw.get("voices", raw.get("data", [])) if isinstance(raw, dict) else raw
+            voice = None
+            for v in voices:
+                if isinstance(v, str):
+                    voice = voice or v
+                    continue
+                vid = v.get("voice_id") or v.get("name") or v.get("id")
+                if (v.get("model_id") or v.get("model")) == tts_model:
+                    voice = vid
+                    break
+                voice = voice or vid
             print(f"[setup] Stimme: {voice}")
             if voice:
                 out["TTS_VOICE"] = voice
