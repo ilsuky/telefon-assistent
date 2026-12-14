@@ -99,6 +99,11 @@ async def setup_speaches() -> dict:
         r = await c.post(f"/models/{STT_MODEL}")
         print(f"[setup] STT {STT_MODEL}: HTTP {r.status_code}")
 
+        tts_base = os.getenv("TTS_BASE_URL")
+        if tts_base and tts_base.rstrip("/") != SPEACHES.rstrip("/"):
+            print(f"[setup] externer TTS-Server {tts_base}, speaches-TTS wird uebersprungen")
+            return out
+
         tts_model = os.getenv("TTS_MODEL")
         if not tts_model:
             reg = _items((await c.get("/registry", params={"task": "text-to-speech"})).json())
