@@ -1,14 +1,21 @@
-"""KI-Telefonassistent fuer 3CX -> LiveKit SIP -> Whisper (speaches) -> Ollama/Open WebUI -> Piper (speaches)."""
+"""KI-Telefonassistent fuer 3CX -> LiveKit SIP -> Whisper (speaches) -> Ollama -> TTS.
+
+v4: Prompt aus Datei (pro Anruf neu gelesen), Wissen aus Open-WebUI-Wissenssammlungen (RAG),
+    mehrere Weiterleitungsziele, austauschbarer TTS-Server, Sprechtempo.
+"""
 import json
 import logging
 import os
 from pathlib import Path
 
+import httpx
 from livekit import api, rtc
 from livekit.agents import (
     Agent,
     AgentServer,
     AgentSession,
+    ChatContext,
+    ChatMessage,
     JobContext,
     RunContext,
     cli,
@@ -33,9 +40,29 @@ def cfg(key: str, default: str | None = None) -> str | None:
 AGENT_NAME = cfg("AGENT_NAME", "telefon-assistent")
 FIRMA = cfg("FIRMA", "unserer Firma")
 SPEACHES_URL = cfg("SPEACHES_URL", "http://speaches:8000/v1")
-TRANSFER_TARGET = cfg("TRANSFER_TARGET")  # z. B. sip:200@192.168.10.5
 
-PROMPT = f"""Du bist die freundliche Telefonassistenz von {FIRMA}.
+# --- Weiterleitung -------------------------------------------------------------------------
+# TRANSFER_TARGET  = Standardziel, z. B. sip:2100@10.140.62.21
+# TRANSFER_TARGETS = optionale Abteilungen, z. B. "Technik=sip:2101@10.140.62.21,Vertrieb=sip:2102@10.140.62.21"
+TRANSFER_DEFAULT = cfg("TRANSFER_TARGET")
+TRANSFER_TARGETS = {
+    k.strip().lower(): v.strip()
+    for k, v in (p.split("=", 1) for p in (cfg("TRANSFER_TARGETS") or "").split(",") if "=" in p)
+}
+
+# --- Wissen aus Open WebUI -----------------------------------------------------------------
+OWUI_URL = (cfg("OWUI_URL") or "").rstrip("/")  # z. B. http://open-webui:8080
+OWUI_API_KEY = cfg("OWUI_API_KEY")
+KNOWLEDGE_IDS = [k.strip() for k in (cfg("OWUI_KNOWLEDGE_IDS") or "").split(",") if k.strip()]
+RAG_K = int(cfg("RAG_K", "4"))
+
+# --- Prompt --------------------------------------------------------------------------------
+PROMPT_FILE = cfg("PROMPT_FILE", "/config/prompt.md")
+GREETING = cfg(
+    "GREETING", f"Guten Tag, Sie sprechen mit dem KI-Assistenten von {FIRMA}. Wie kann ich Ihnen helfen?"
+)
+
+BASIS_REGELN = f"""Du bist die freundliche Telefonassistenz von {FIRMA}.
 Regeln:
 - Sprich immer Deutsch und siez den Anrufer.
 - Antworte kurz: ein bis zwei Saetze. Keine Aufzaehlungen, kein Markdown, keine Emojis.
@@ -46,14 +73,68 @@ Regeln:
 """
 
 
+def build_instructions() -> str:
+    """Wird bei jedem Anruf neu gebaut: Aenderungen an prompt.md gelten ab dem naechsten Anruf."""
+    teile = [BASIS_REGELN]
+    p = Path(PROMPT_FILE)
+    if p.exists():
+        teile.append("Wissen und Vorgaben des Unternehmens:\n" + p.read_text(encoding="utf-8"))
+    elif cfg("SYSTEM_PROMPT"):
+        teile.append(cfg("SYSTEM_PROMPT"))
+    if TRANSFER_TARGETS:
+        teile.append(
+            "Moegliche Weiterleitungsziele fuer das Tool `weiterleiten`: "
+            + ", ".join(k.capitalize() for k in TRANSFER_TARGETS)
+            + ". Ohne passendes Ziel leer lassen (Zentrale)."
+        )
+    return "\n\n".join(teile)
+
+
+async def wissen_suchen(frage: str) -> str:
+    """Sucht passende Textstellen in den Open-WebUI-Wissenssammlungen."""
+    try:
+        async with httpx.AsyncClient(timeout=3) as c:
+            r = await c.post(
+                f"{OWUI_URL}/api/v1/retrieval/query/collection",
+                headers={"Authorization": f"Bearer {OWUI_API_KEY}"},
+                json={"collection_names": KNOWLEDGE_IDS, "query": frage, "k": RAG_K},
+            )
+            r.raise_for_status()
+            docs = r.json().get("documents") or []
+        chunks = [d for gruppe in docs for d in (gruppe or []) if d][:RAG_K]
+        return "\n---\n".join(c.strip()[:800] for c in chunks)
+    except Exception as e:  # noqa: BLE001
+        log.warning("Wissenssuche fehlgeschlagen: %s", e)
+        return ""
+
+
 class Telefonassistent(Agent):
     def __init__(self) -> None:
-        super().__init__(instructions=cfg("SYSTEM_PROMPT") or PROMPT)
+        super().__init__(instructions=build_instructions())
+
+    async def on_user_turn_completed(self, turn_ctx: ChatContext, new_message: ChatMessage) -> None:
+        # Vor jeder Antwort passende Stellen aus der Wissenssammlung holen (RAG)
+        text = new_message.text_content
+        if not (OWUI_URL and OWUI_API_KEY and KNOWLEDGE_IDS and text):
+            return
+        wissen = await wissen_suchen(text)
+        if wissen:
+            log.info("Wissen gefunden (%d Zeichen)", len(wissen))
+            turn_ctx.add_message(
+                role="assistant",
+                content="Hintergrundwissen fuer die naechste Antwort (nur verwenden, wenn es passt):\n"
+                + wissen,
+            )
 
     @function_tool()
-    async def weiterleiten(self, context: RunContext) -> str:
-        """Leitet den Anrufer an einen Mitarbeiter weiter. Nur aufrufen, nachdem der Anrufer zugestimmt hat."""
-        if not TRANSFER_TARGET:
+    async def weiterleiten(self, context: RunContext, ziel: str = "") -> str:
+        """Leitet den Anrufer an einen Mitarbeiter weiter. Nur aufrufen, nachdem der Anrufer zugestimmt hat.
+
+        Args:
+            ziel: Abteilung aus der Liste der Weiterleitungsziele. Leer lassen fuer die Zentrale.
+        """
+        target = TRANSFER_TARGETS.get(ziel.strip().lower()) or TRANSFER_DEFAULT
+        if not target:
             return "Weiterleitung ist nicht eingerichtet. Biete an, eine Nachricht aufzunehmen."
         job = get_job_context()
         caller = next(
@@ -63,6 +144,7 @@ class Telefonassistent(Agent):
         )
         if caller is None:
             return "Kein Anrufer gefunden."
+        log.info("Weiterleitung an %s (ziel=%r)", target, ziel)
         await context.session.generate_reply(
             instructions="Sage dem Anrufer kurz, dass du ihn jetzt verbindest."
         )
@@ -71,12 +153,12 @@ class Telefonassistent(Agent):
                 api.TransferSIPParticipantRequest(
                     room_name=job.room.name,
                     participant_identity=caller.identity,
-                    transfer_to=TRANSFER_TARGET,
+                    transfer_to=target,
                 )
             )
         except Exception as e:  # noqa: BLE001
             log.error("Weiterleitung fehlgeschlagen: %s", e)
-            return "Weiterleitung fehlgeschlagen. Entschuldige dich und biete Rueckruf an."
+            return "Weiterleitung fehlgeschlagen. Entschuldige dich und biete einen Rueckruf an."
         return "Weitergeleitet."
 
     @function_tool()
@@ -86,6 +168,18 @@ class Telefonassistent(Agent):
         job = get_job_context()
         await job.api.room.delete_room(api.DeleteRoomRequest(room=job.room.name))
         return "Aufgelegt."
+
+
+def build_tts():
+    kwargs = dict(
+        model=cfg("TTS_MODEL"),
+        voice=cfg("TTS_VOICE", "default"),
+        base_url=cfg("TTS_BASE_URL", SPEACHES_URL),
+        api_key=cfg("TTS_API_KEY", "speaches"),
+    )
+    if cfg("TTS_SPEED"):
+        kwargs["speed"] = float(cfg("TTS_SPEED"))
+    return openai.TTS(**kwargs)
 
 
 server = AgentServer()
@@ -107,20 +201,10 @@ async def telefon(ctx: JobContext) -> None:
             api_key=cfg("LLM_API_KEY", "ollama"),
             temperature=0.3,
         ),
-        tts=openai.TTS(
-            model=cfg("TTS_MODEL"),
-            voice=cfg("TTS_VOICE", "default"),
-            base_url=SPEACHES_URL,
-            api_key="speaches",
-        ),
+        tts=build_tts(),
     )
     await session.start(room=ctx.room, agent=Telefonassistent())
-    await session.generate_reply(
-        instructions=(
-            f"Begruesse den Anrufer: 'Guten Tag, Sie sprechen mit dem KI-Assistenten von {FIRMA}. "
-            "Wie kann ich Ihnen helfen?'"
-        )
-    )
+    await session.say(GREETING)
 
 
 if __name__ == "__main__":
