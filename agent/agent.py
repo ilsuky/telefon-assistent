@@ -6,6 +6,8 @@ v4: Prompt aus Datei (pro Anruf neu gelesen), Wissen aus Open-WebUI-Wissenssamml
 import json
 import logging
 import os
+import re
+from collections.abc import AsyncIterable
 from pathlib import Path
 
 import httpx
@@ -17,6 +19,7 @@ from livekit.agents import (
     ChatContext,
     ChatMessage,
     JobContext,
+    ModelSettings,
     RunContext,
     cli,
     function_tool,
@@ -55,6 +58,33 @@ OWUI_URL = (cfg("OWUI_URL") or "").rstrip("/")  # z. B. http://open-webui:8080
 OWUI_API_KEY = cfg("OWUI_API_KEY")
 KNOWLEDGE_IDS = [k.strip() for k in (cfg("OWUI_KNOWLEDGE_IDS") or "").split(",") if k.strip()]
 RAG_K = int(cfg("RAG_K", "4"))
+
+# --- Aussprache ----------------------------------------------------------------------------
+# AUSSPRACHE="Citynet=Sitti-nett,3CX=Drei C X"  -> wird nur fuer die Sprachausgabe ersetzt
+AUSSPRACHE = [
+    (re.compile(rf"\b{re.escape(k.strip())}\b", re.IGNORECASE), v.strip())
+    for k, v in (p.split("=", 1) for p in (cfg("AUSSPRACHE") or "").split(",") if "=" in p)
+]
+
+
+def aussprechen(text: str) -> str:
+    for muster, ersatz in AUSSPRACHE:
+        text = muster.sub(ersatz, text)
+    return text
+
+
+async def _aussprache_stream(text: AsyncIterable[str]) -> AsyncIterable[str]:
+    # Token kommen gestueckelt ("City" + "net"): bis zum letzten Leerzeichen puffern
+    puffer = ""
+    async for teil in text:
+        puffer += teil
+        cut = max(puffer.rfind(" "), puffer.rfind("\n"))
+        if cut >= 0:
+            yield aussprechen(puffer[: cut + 1])
+            puffer = puffer[cut + 1 :]
+    if puffer:
+        yield aussprechen(puffer)
+
 
 # --- Prompt --------------------------------------------------------------------------------
 PROMPT_FILE = cfg("PROMPT_FILE", "/config/prompt.md")
@@ -111,6 +141,11 @@ async def wissen_suchen(frage: str) -> str:
 class Telefonassistent(Agent):
     def __init__(self) -> None:
         super().__init__(instructions=build_instructions())
+
+    async def tts_node(self, text: AsyncIterable[str], model_settings: ModelSettings):
+        if not AUSSPRACHE:
+            return Agent.default.tts_node(self, text, model_settings)
+        return Agent.default.tts_node(self, _aussprache_stream(text), model_settings)
 
     async def on_user_turn_completed(self, turn_ctx: ChatContext, new_message: ChatMessage) -> None:
         # Vor jeder Antwort passende Stellen aus der Wissenssammlung holen (RAG)
