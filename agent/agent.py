@@ -3,6 +3,7 @@
 v4: Prompt aus Datei (pro Anruf neu gelesen), Wissen aus Open-WebUI-Wissenssammlungen (RAG),
     mehrere Weiterleitungsziele, austauschbarer TTS-Server, Sprechtempo.
 """
+import asyncio
 import json
 import logging
 import os
@@ -54,6 +55,16 @@ TRANSFER_MODE = (cfg("TRANSFER_MODE") or "dial").lower()
 FEHLGESCHLAGEN = (
     "Weiterleitung fehlgeschlagen, niemand erreichbar. Entschuldige dich kurz und biete an, "
     "Name und Anliegen aufzunehmen. Versprich keinen Rueckruf."
+)
+# Absicherung fuer kleine LLMs: kuendigt der Agent eine Weiterleitung / einen Abschied an,
+# ohne das Tool aufzurufen, fuehren wir die Aktion trotzdem aus.
+WEITERLEITEN_RE = re.compile(
+    r"\b(ich verbinde (sie|dich)|verbinde (sie|dich) jetzt|"
+    r"(leite|werde) (sie|dich|ihre anfrage|deine anfrage)\b.*\b(weiter|weiterleiten|verbinden))",
+    re.IGNORECASE,
+)
+ABSCHIED_RE = re.compile(
+    r"\b(auf wiederh[öo]ren|auf wiedersehen|einen sch[öo]nen tag noch|tsch[üu]ss)\b", re.IGNORECASE
 )
 TRANSFER_TARGETS = {
     k.strip().lower(): v.strip()
@@ -152,6 +163,7 @@ async def wissen_suchen(frage: str) -> str:
 class Telefonassistent(Agent):
     def __init__(self) -> None:
         super().__init__(instructions=build_instructions())
+        self.verbindung_laeuft = False
 
     async def tts_node(self, text: AsyncIterable[str], model_settings: ModelSettings):
         if not AUSSPRACHE:
@@ -177,11 +189,23 @@ class Telefonassistent(Agent):
 
     @function_tool()
     async def weiterleiten(self, context: RunContext, ziel: str = "") -> str:
-        """Leitet den Anrufer an einen Mitarbeiter weiter. Nur aufrufen, nachdem der Anrufer zugestimmt hat.
+        """Verbindet den Anrufer mit einem Mitarbeiter. Immer aufrufen, wenn du den Anrufer verbinden oder weiterleiten willst.
 
         Args:
             ziel: Abteilung aus der Liste der Weiterleitungsziele. Leer lassen fuer die Zentrale.
         """
+        return await self.verbinden(context.session, ziel)
+
+    async def verbinden(self, session: AgentSession, ziel: str = "") -> str:
+        if self.verbindung_laeuft:
+            return "Weiterleitung laeuft bereits."
+        self.verbindung_laeuft = True
+        ergebnis = await self._verbinden(session, ziel)
+        if ergebnis != "Weitergeleitet.":
+            self.verbindung_laeuft = False
+        return ergebnis
+
+    async def _verbinden(self, session: AgentSession, ziel: str) -> str:
         target = TRANSFER_TARGETS.get(ziel.strip().lower()) or TRANSFER_DEFAULT
         if not target:
             return "Weiterleitung ist nicht eingerichtet. Biete an, eine Nachricht aufzunehmen."
@@ -194,8 +218,7 @@ class Telefonassistent(Agent):
         if caller is None:
             return "Kein Anrufer gefunden."
         log.info("Weiterleitung an %s (ziel=%r, modus=%s)", target, ziel, TRANSFER_MODE)
-        await context.session.say("Einen Moment bitte, ich verbinde Sie.")
-        await context.wait_for_playout()
+        await session.say("Einen Moment bitte, ich verbinde Sie.")
 
         if TRANSFER_MODE == "refer":
             try:
@@ -298,14 +321,36 @@ async def telefon(ctx: JobContext) -> None:
         ),
         tts=build_tts(),
     )
+    agent = Telefonassistent()
+
+    async def _auto_weiterleiten(ziel: str) -> None:
+        log.info("Absicherung: Weiterleitung angekuendigt, aber kein Tool-Aufruf -> verbinde (ziel=%r)", ziel)
+        if await agent.verbinden(session, ziel) != "Weitergeleitet.":
+            await session.say("Leider ist gerade niemand erreichbar. Kann ich Ihnen anders weiterhelfen?")
+
+    async def _auto_auflegen() -> None:
+        log.info("Absicherung: Verabschiedung erkannt -> lege auf")
+        await asyncio.sleep(1.5)
+        await ctx.api.room.delete_room(api.DeleteRoomRequest(room=ctx.room.name))
+
     @session.on("conversation_item_added")
     def _protokoll(ev) -> None:
         # Gespraechsprotokoll im Log: was Whisper verstanden und was das LLM geantwortet hat
         rolle = getattr(ev.item, "role", None)
-        if rolle:  # z. B. AgentHandoff-Eintraege haben keine Rolle
-            log.info("GESPRAECH %s: %s", rolle, ev.item.text_content)
+        if not rolle:  # z. B. AgentHandoff-Eintraege haben keine Rolle
+            return
+        text = ev.item.text_content or ""
+        log.info("GESPRAECH %s: %s", rolle, text)
+        if rolle != "assistant" or agent.verbindung_laeuft:
+            return
+        if WEITERLEITEN_RE.search(text) and not text.strip().endswith("?"):
+            t = text.lower()
+            ziel = next((k for k in TRANSFER_TARGETS if k in t), "")
+            asyncio.create_task(_auto_weiterleiten(ziel))
+        elif ABSCHIED_RE.search(text):
+            asyncio.create_task(_auto_auflegen())
 
-    await session.start(room=ctx.room, agent=Telefonassistent())
+    await session.start(room=ctx.room, agent=agent)
     await session.say(GREETING)
 
 
