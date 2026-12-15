@@ -49,6 +49,12 @@ SPEACHES_URL = cfg("SPEACHES_URL", "http://speaches:8000/v1")
 # TRANSFER_TARGET  = Standardziel, z. B. sip:2100@10.140.62.21
 # TRANSFER_TARGETS = optionale Abteilungen, z. B. "Technik=sip:2101@10.140.62.21,Vertrieb=sip:2102@10.140.62.21"
 TRANSFER_DEFAULT = cfg("TRANSFER_TARGET")
+# "dial" = Agent ruft das Ziel ueber die 3CX an und verbindet (3CX lehnt REFER vom Trunk mit 403 ab)
+TRANSFER_MODE = (cfg("TRANSFER_MODE") or "dial").lower()
+FEHLGESCHLAGEN = (
+    "Weiterleitung fehlgeschlagen, niemand erreichbar. Entschuldige dich kurz und biete an, "
+    "Name und Anliegen aufzunehmen. Versprich keinen Rueckruf."
+)
 TRANSFER_TARGETS = {
     k.strip().lower(): v.strip()
     for k, v in (p.split("=", 1) for p in (cfg("TRANSFER_TARGETS") or "").split(",") if "=" in p)
@@ -187,21 +193,49 @@ class Telefonassistent(Agent):
         )
         if caller is None:
             return "Kein Anrufer gefunden."
-        log.info("Weiterleitung an %s (ziel=%r)", target, ziel)
-        await context.session.generate_reply(
-            instructions="Sage dem Anrufer kurz, dass du ihn jetzt verbindest."
-        )
-        try:
-            await job.api.sip.transfer_sip_participant(
-                api.TransferSIPParticipantRequest(
-                    room_name=job.room.name,
-                    participant_identity=caller.identity,
-                    transfer_to=target,
+        log.info("Weiterleitung an %s (ziel=%r, modus=%s)", target, ziel, TRANSFER_MODE)
+        await context.session.say("Einen Moment bitte, ich verbinde Sie.")
+        await context.wait_for_playout()
+
+        if TRANSFER_MODE == "refer":
+            try:
+                await job.api.sip.transfer_sip_participant(
+                    api.TransferSIPParticipantRequest(
+                        room_name=job.room.name,
+                        participant_identity=caller.identity,
+                        transfer_to=target,
+                    )
                 )
+            except Exception as e:  # noqa: BLE001
+                log.error("Weiterleitung fehlgeschlagen: %s", e)
+                return FEHLGESCHLAGEN
+            return "Weitergeleitet."
+
+        # Modus "dial": Kollegin ueber die 3CX anrufen und in dieses Gespraech holen
+        nummer = re.sub(r"^sips?:", "", target).split("@")[0]
+        trunk_id = cfg("OUTBOUND_TRUNK_ID")
+        if not trunk_id:
+            log.error("Weiterleitung: kein OUTBOUND_TRUNK_ID (setup_sip.py pruefen)")
+            return FEHLGESCHLAGEN
+        anruf = dict(
+            sip_trunk_id=trunk_id,
+            sip_call_to=nummer,
+            room_name=job.room.name,
+            participant_identity=f"mitarbeiter_{nummer}",
+            participant_name="Mitarbeiter",
+            wait_until_answered=True,
+        )
+        if caller.attributes.get("sip.phoneNumber"):  # Kollegin sieht die Nummer des Anrufers
+            anruf["sip_number"] = caller.attributes["sip.phoneNumber"]
+        try:
+            await job.api.sip.create_sip_participant(
+                api.CreateSIPParticipantRequest(**anruf)
             )
         except Exception as e:  # noqa: BLE001
-            log.error("Weiterleitung fehlgeschlagen: %s", e)
-            return "Weiterleitung fehlgeschlagen. Entschuldige dich und biete einen Rueckruf an."
+            log.error("Weiterleitung an %s fehlgeschlagen: %s", nummer, e)
+            return FEHLGESCHLAGEN
+        log.info("Mitarbeiter %s hat abgehoben, Agent steigt aus", nummer)
+        job.shutdown(reason="weitergeleitet")
         return "Weitergeleitet."
 
     @function_tool()
