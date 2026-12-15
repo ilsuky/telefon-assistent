@@ -213,6 +213,19 @@ class Telefonassistent(Agent):
         return "Aufgelegt."
 
 
+def build_stt():
+    kwargs = dict(
+        model=cfg("STT_MODEL", "Systran/faster-whisper-small"),
+        language="de",
+        base_url=SPEACHES_URL,
+        api_key="speaches",
+    )
+    # Fachbegriffe als Hinweis fuer Whisper, z. B. "Citynet, Kundennummer, Stoerung, Router"
+    if cfg("STT_PROMPT"):
+        kwargs["prompt"] = cfg("STT_PROMPT")
+    return openai.STT(**kwargs)
+
+
 def build_tts():
     if (cfg("TTS_PROVIDER") or "").lower() == "murf":
         from livekit.plugins import murf  # braucht MURF_API_KEY als Umgebungsvariable
@@ -242,12 +255,7 @@ server = AgentServer()
 async def telefon(ctx: JobContext) -> None:
     session = AgentSession(
         vad=silero.VAD.load(),
-        stt=openai.STT(
-            model=cfg("STT_MODEL", "Systran/faster-whisper-small"),
-            language="de",
-            base_url=SPEACHES_URL,
-            api_key="speaches",
-        ),
+        stt=build_stt(),
         llm=openai.LLM(
             model=cfg("LLM_MODEL", "qwen2.5:7b"),
             base_url=cfg("LLM_BASE_URL", "http://ollama:11434/v1"),
@@ -259,7 +267,9 @@ async def telefon(ctx: JobContext) -> None:
     @session.on("conversation_item_added")
     def _protokoll(ev) -> None:
         # Gespraechsprotokoll im Log: was Whisper verstanden und was das LLM geantwortet hat
-        log.info("GESPRAECH %s: %s", ev.item.role, ev.item.text_content)
+        rolle = getattr(ev.item, "role", None)
+        if rolle:  # z. B. AgentHandoff-Eintraege haben keine Rolle
+            log.info("GESPRAECH %s: %s", rolle, ev.item.text_content)
 
     await session.start(room=ctx.room, agent=Telefonassistent())
     await session.say(GREETING)
