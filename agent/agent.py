@@ -28,6 +28,7 @@ from livekit.agents import (
 from livekit.plugins import openai, silero
 
 log = logging.getLogger("telefon-assistent")
+log.setLevel(logging.INFO)
 
 # Werte, die setup_sip.py beim Start ermittelt (z. B. TTS-Modell/Stimme). ENV hat Vorrang.
 _RUNTIME = {}
@@ -57,7 +58,7 @@ TRANSFER_TARGETS = {
 OWUI_URL = (cfg("OWUI_URL") or "").rstrip("/")  # z. B. http://open-webui:8080
 OWUI_API_KEY = cfg("OWUI_API_KEY")
 KNOWLEDGE_IDS = [k.strip() for k in (cfg("OWUI_KNOWLEDGE_IDS") or "").split(",") if k.strip()]
-RAG_K = int(cfg("RAG_K", "4"))
+RAG_K = int(cfg("RAG_K", "2"))
 
 # --- Aussprache ----------------------------------------------------------------------------
 # AUSSPRACHE="Citynet=Sitti-nett,3CX=Drei C X"  -> wird nur fuer die Sprachausgabe ersetzt
@@ -130,9 +131,13 @@ async def wissen_suchen(frage: str) -> str:
                 json={"collection_names": KNOWLEDGE_IDS, "query": frage, "k": RAG_K},
             )
             r.raise_for_status()
-            docs = r.json().get("documents") or []
-        chunks = [d for gruppe in docs for d in (gruppe or []) if d][:RAG_K]
-        return "\n---\n".join(c.strip()[:800] for c in chunks)
+            data = r.json()
+        docs = [d for g in (data.get("documents") or []) for d in (g or [])]
+        dist = [x for g in (data.get("distances") or []) for x in (g or [])]
+        quellen = [m.get("name", "?") for g in (data.get("metadatas") or []) for m in (g or [])]
+        log.info("Wissenssuche %r -> %s", frage, list(zip(quellen, [round(x, 3) for x in dist])))
+        chunks = [d for d in docs if d][:RAG_K]
+        return "\n---\n".join(c.strip()[:600] for c in chunks)
     except Exception as e:  # noqa: BLE001
         log.warning("Wissenssuche fehlgeschlagen: %s", e)
         return ""
@@ -156,9 +161,12 @@ class Telefonassistent(Agent):
         if wissen:
             log.info("Wissen gefunden (%d Zeichen)", len(wissen))
             turn_ctx.add_message(
-                role="assistant",
-                content="Hintergrundwissen fuer die naechste Antwort (nur verwenden, wenn es passt):\n"
-                + wissen,
+                role="system",
+                content=(
+                    "Auszug aus der Wissensdatenbank. Nutze ihn NUR, wenn er die aktuelle Frage "
+                    "des Anrufers direkt beantwortet. Sonst ignoriere ihn vollstaendig und lies "
+                    "ihn niemals vor:\n" + wissen
+                ),
             )
 
     @function_tool()
@@ -248,6 +256,11 @@ async def telefon(ctx: JobContext) -> None:
         ),
         tts=build_tts(),
     )
+    @session.on("conversation_item_added")
+    def _protokoll(ev) -> None:
+        # Gespraechsprotokoll im Log: was Whisper verstanden und was das LLM geantwortet hat
+        log.info("GESPRAECH %s: %s", ev.item.role, ev.item.text_content)
+
     await session.start(room=ctx.room, agent=Telefonassistent())
     await session.say(GREETING)
 
