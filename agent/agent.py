@@ -206,6 +206,14 @@ class Telefonassistent(Agent):
 
 
 def build_tts():
+    if (cfg("TTS_PROVIDER") or "").lower() == "murf":
+        from livekit.plugins import murf  # braucht MURF_API_KEY als Umgebungsvariable
+
+        return murf.TTS(
+            voice=cfg("MURF_VOICE", "de-DE-matthias"),
+            style=cfg("MURF_STYLE", "Conversational"),
+            model=cfg("MURF_MODEL", "FALCON"),
+        )
     kwargs = dict(
         model=cfg("TTS_MODEL"),
         voice=cfg("TTS_VOICE", "default"),
@@ -214,6 +222,8 @@ def build_tts():
     )
     if cfg("TTS_SPEED"):
         kwargs["speed"] = float(cfg("TTS_SPEED"))
+    if cfg("TTS_FORMAT"):  # z. B. "wav" fuer VoxCPM2/vLLM-Omni
+        kwargs["response_format"] = cfg("TTS_FORMAT")
     return openai.TTS(**kwargs)
 
 
